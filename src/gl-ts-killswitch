@@ -1,0 +1,413 @@
+#!/bin/sh
+#
+# gl-ts-killswitch - automatic leak protection for GL.iNet routers using a
+#                    Tailscale exit node.
+#
+# GL.iNet's built-in "Block Non-VPN Traffic" is wired to their VPN client
+# (wgclient / OpenVPN) only. It does nothing when your egress path is a
+# Tailscale exit node, so when tailscaled dies or the exit node drops, LAN
+# traffic silently falls back to the local WAN.
+#
+# Usage: gl-ts-killswitch status | reconcile | teardown | override <on|off|auto>
+#
+set -u
+
+PRIO_BLOCK=5279
+INTENT_CACHE=/etc/gl-ts-killswitch.intent
+OVERRIDE_FILE=/etc/gl-ts-killswitch.override
+
+# Deliberately in tmpfs, so it vanishes on every reboot. This is what stops
+# the router stranding itself: see desired_state().
+HEALTHY_MARKER=/var/run/gl-ts-killswitch.seen-healthy
+LOCK_DIR=/var/lock/gl-ts-killswitch.lock
+DNS_TAG="gl-ts-killswitch-dns"
+VERSION=0.8.0
+
+# busybox's ip applet does not support `type unreachable`, and every call here
+# suppresses stderr, so a bare `ip` resolving to busybox would fail silently
+# and open.
+#
+# Do NOT "harden" this by pointing at /usr/libexec/ip-full directly. It is a
+# multi-call binary and rejects its own subcommands when invoked by that path:
+#   /usr/libexec/ip-full rule add ...  ->  Object "-full" is unknown
+# Use the symlink, then prove the capability rather than assuming it.
+IP=/sbin/ip
+[ -x "$IP" ] || IP=$(command -v ip 2>/dev/null || echo ip)
+
+IPT="iptables -w"
+IPT6="ip6tables -w"
+
+log() { logger -t gl-ts-killswitch "$*"; }
+
+ip_is_capable() {
+    $IP rule add from 192.0.2.0/24 priority 5276 type unreachable 2>/dev/null || return 1
+    $IP rule del priority 5276 2>/dev/null
+    return 0
+}
+
+# ---------------------------------------------------------------- discovery
+
+protected_ifaces() {
+    for i in br-lan br-guest; do
+        $IP link show "$i" >/dev/null 2>&1 && echo "$i"
+    done
+}
+
+# Informational only. The rules no longer depend on these.
+subnet4_of()  { $IP -4 route show dev "$1" scope link 2>/dev/null | awk 'NR==1 {print $1}'; }
+subnets6_of() {
+    $IP -6 route show dev "$1" proto kernel 2>/dev/null \
+        | awk '$1 !~ /^fe80/ && $1 ~ /\// {print $1}'
+}
+
+# ------------------------------------------------------------------- intent
+
+# GL.iNet firmware does not necessarily write exit_node_ip to uci (verified
+# absent on a Slate Plus running 4.5.19), so the daemon's own prefs are the
+# primary signal.
+prefs_exit_node() {
+    pidof tailscaled >/dev/null 2>&1 || return 1
+    tailscale debug prefs 2>/dev/null \
+        | grep -o '"ExitNodeID"[[:space:]]*:[[:space:]]*"[^"]*"' \
+        | sed 's/.*"\([^"]*\)"$/\1/'
+}
+
+# "protect" or "open".
+#
+# The on-disk cache is load bearing and must not be removed as "redundant".
+# It is the only thing that can answer this once tailscaled is gone, which is
+# exactly when protection matters. Without it, desired_state returns "open"
+# during an outage and the kill switch disarms itself.
+desired_state() {
+    if [ -f "$OVERRIDE_FILE" ]; then
+        case "$(cat "$OVERRIDE_FILE" 2>/dev/null)" in
+            on)  echo "protect"; return 0 ;;
+            off) echo "open";    return 0 ;;
+        esac
+    fi
+
+    # Distinguish "switched off" from "could not read". Overwriting the cache on
+    # a uci failure would destroy the only state that can answer once tailscaled
+    # is gone, which the comment above calls irreplaceable.
+    if [ ! -f /etc/config/tailscale ]; then
+        log "WARNING: /etc/config/tailscale unreadable, preserving cached intent"
+        if [ -f "$INTENT_CACHE" ]; then cat "$INTENT_CACHE"; else echo "open"; fi
+        return 0
+    fi
+    if [ "$(uci -q get tailscale.settings.enabled)" != "1" ]; then
+        echo open > "$INTENT_CACHE" 2>/dev/null
+        echo "open"; return 0
+    fi
+
+    if pidof tailscaled >/dev/null 2>&1; then
+        node=$(prefs_exit_node 2>/dev/null)
+        [ -n "${node:-}" ] || node=$(uci -q get tailscale.settings.exit_node_ip)
+        if [ -n "${node:-}" ]; then
+            # Records that tailscaled was RUNNING with an exit node configured
+            # at some point this boot. Note this is not a connectivity proof: a
+            # daemon that started but never reached the tailnet still sets it.
+            # It is enough to prevent the strand-after-reboot case, not enough
+            # to claim the tunnel ever carried traffic.
+            touch "$HEALTHY_MARKER" 2>/dev/null
+            echo protect > "$INTENT_CACHE" 2>/dev/null; echo "protect"
+        else
+            echo open > "$INTENT_CACHE" 2>/dev/null; echo "open"
+        fi
+        return 0
+    fi
+
+    # Daemon gone. Blocking here is right ONLY if the tunnel was working
+    # earlier in this boot, because then its absence is a failure worth
+    # protecting against.
+    #
+    # If it has never been up since boot, blocking would be a trap. That is
+    # what stranded a real router: a test left tailscaled stopped, the cached
+    # intent still said protect, and every reboot re-armed into a dark LAN
+    # that another reboot could not clear. Recovery needed a command the user
+    # had no reason to know.
+    #
+    # So: no healthy tunnel seen this boot means stay open. You are not
+    # protected, but you are also not routing through anything, so there is
+    # nothing to leak, the VPN being down is plainly visible, and the router
+    # can always be recovered by rebooting it.
+    if [ -f "$INTENT_CACHE" ] && [ "$(cat "$INTENT_CACHE" 2>/dev/null)" = "protect" ] \
+       && [ -f "$HEALTHY_MARKER" ]; then
+        echo "protect"
+    else
+        echo "open"
+    fi
+    return 0
+}
+
+# ------------------------------------------------------------- routing rules
+#
+# Matched on INGRESS INTERFACE, not source subnet. This is the difference
+# between a tool with a lockout mode and one without:
+#
+#   - Locally generated packets have no iif, so the router's own replies to
+#     its clients can never match. No companion "allow" rule is needed, and
+#     the 5279-without-its-partner blackout simply cannot exist.
+#   - A client that sets a static address outside the DHCP range is still
+#     caught, because the rule never looks at the source address.
+#   - Renumbering the LAN changes nothing. The rules do not name a subnet.
+#   - Same-subnet client traffic is switched by the bridge and never reaches
+#     a routing decision, so it is unaffected.
+#
+# LAN-to-router traffic (SSH, admin UI, DNS) is destined for a local address
+# and matches the `local` table at priority 0, long before this rule.
+
+have_block4() { $IP rule show 2>/dev/null    | grep -q "^${PRIO_BLOCK}:.*iif ${1}[[:space:]]*unreachable"; }
+have_block6() { $IP -6 rule show 2>/dev/null | grep -q "^${PRIO_BLOCK}:.*iif ${1}[[:space:]]*unreachable"; }
+
+# Per interface, so a bridge that came up late (guest wifi) is not mistaken
+# for covered just because another one is.
+routing_rules_ok() {
+    any=0
+    for iface in $(protected_ifaces); do
+        any=1
+        have_block4 "$iface" || return 1
+        have_block6 "$iface" || return 1
+    done
+    [ "$any" -eq 1 ]
+}
+
+install_routing_rules() {
+    ok=0
+    for iface in $(protected_ifaces); do
+        have_block4 "$iface" || \
+            $IP rule add iif "$iface" priority "$PRIO_BLOCK" type unreachable 2>/dev/null
+        have_block6 "$iface" || \
+            $IP -6 rule add iif "$iface" priority "$PRIO_BLOCK" type unreachable 2>/dev/null
+
+        # Count what is observably present, not what was attempted.
+        have_block4 "$iface" && ok=$((ok + 1))
+        have_block4 "$iface" || log "ERROR: could not install v4 block for $iface"
+    done
+    [ "$ok" -gt 0 ]
+}
+
+remove_routing_rules() {
+    while $IP rule show 2>/dev/null | grep -q "^${PRIO_BLOCK}:"; do
+        $IP rule del priority "$PRIO_BLOCK" 2>/dev/null || break
+    done
+    while $IP -6 rule show 2>/dev/null | grep -q "^${PRIO_BLOCK}:"; do
+        $IP -6 rule del priority "$PRIO_BLOCK" 2>/dev/null || break
+    done
+}
+
+# ----------------------------------------------------------------- dns rules
+#
+# The routing rules cannot cover DNS on their own. Clients resolve against the
+# router, and GL's dns_over_lan redirect forces them to even if configured
+# otherwise. That traffic is destined for a LOCAL address, so it matches the
+# `local` table at priority 0 and never reaches the block rule. Left alone,
+# content is stopped while every domain looked up still crosses the untrusted
+# link.
+#
+# The obvious fix, rejecting client queries at INPUT while protecting, is
+# WRONG and was shipped briefly in 0.7.0. It is an ACTIVE block, so it killed
+# all client DNS the entire time the kill switch was armed, including while
+# the tunnel was perfectly healthy. Verified on hardware: every lookup timed
+# out with a working exit node. A tool that breaks the network whenever it is
+# armed is worse than no tool.
+#
+# Instead, redirect client queries to an EXTERNAL resolver. That turns them
+# into ordinary forwarded traffic, which the passive 5279 rule already
+# governs, so DNS inherits exactly the same behaviour as everything else:
+#
+#     tunnel up    ->  DNAT, then routed via tailscaled's rule at 5270,
+#                      resolved through the exit node
+#     tunnel down  ->  DNAT, then iif matches 5279, unreachable
+#
+# No detection, no daemon, and no separate failure mode.
+#
+# Critically, this leaves the ROUTER's own resolution alone. dnsmasq's
+# upstream queries are locally generated, have no iif, and never match 5279.
+# That matters because /etc/resolv.conf points at 127.0.0.1, so tailscaled
+# resolves through dnsmasq: breaking that path would leave it unable to find
+# its control plane and the tunnel could never re-establish.
+#
+# Trade-off, documented in the README: clients lose local hostname resolution
+# and any GL DNS features (adblock, parental controls) while protected.
+DNS_REDIRECT=$(uci -q get tailscale.settings.ks_dns_redirect  || echo 1.1.1.1)
+DNS_REDIRECT6=$(uci -q get tailscale.settings.ks_dns_redirect6 || echo 2606:4700:4700::1111)
+
+dns_rules_ok() {
+    any=0
+    for iface in $(protected_ifaces); do
+        any=1
+        $IPT -t nat -S PREROUTING 2>/dev/null | grep -q -- "-i $iface .*$DNS_TAG" || return 1
+    done
+    [ "$any" -eq 1 ]
+}
+dns_rules_any() { $IPT -t nat -S PREROUTING 2>/dev/null | grep -q "$DNS_TAG"; }
+
+install_dns_rules() {
+    ok=0
+    v6_failed=0
+    for iface in $(protected_ifaces); do
+        for proto in udp tcp; do
+            # Inserted at position 1 so it wins against GL's dns_over_lan
+            # redirect, which sends queries to the router instead.
+            $IPT -t nat -C PREROUTING -i "$iface" -p "$proto" --dport 53 \
+                -m comment --comment "$DNS_TAG" -j DNAT --to-destination "$DNS_REDIRECT" 2>/dev/null || \
+            $IPT -t nat -I PREROUTING 1 -i "$iface" -p "$proto" --dport 53 \
+                -m comment --comment "$DNS_TAG" -j DNAT --to-destination "$DNS_REDIRECT" 2>/dev/null
+
+            $IPT -t nat -C PREROUTING -i "$iface" -p "$proto" --dport 53 \
+                -m comment --comment "$DNS_TAG" -j DNAT --to-destination "$DNS_REDIRECT" 2>/dev/null && ok=$((ok + 1))
+
+            # IPv6. If the router advertises itself as a resolver over RA RDNSS
+            # or DHCPv6, which OpenWrt does by default, v6 queries would reach
+            # dnsmasq and be forwarded over the WAN while this reports ARMED.
+            # NAT66 is not present on every build, so this is attempted and the
+            # gap is reported rather than assumed closed.
+            $IPT6 -t nat -C PREROUTING -i "$iface" -p "$proto" --dport 53 \
+                -m comment --comment "$DNS_TAG" -j DNAT --to-destination "$DNS_REDIRECT6" 2>/dev/null || \
+            $IPT6 -t nat -I PREROUTING 1 -i "$iface" -p "$proto" --dport 53 \
+                -m comment --comment "$DNS_TAG" -j DNAT --to-destination "$DNS_REDIRECT6" 2>/dev/null || \
+                v6_failed=1
+        done
+    done
+    if [ "${v6_failed:-0}" -eq 1 ]; then
+        log "WARNING: IPv6 DNS redirect could not be installed (no NAT66?). If this LAN has IPv6, client DNS can leak over it."
+    fi
+    [ "$ok" -gt 0 ]
+}
+
+remove_dns_rules() {
+    # By line number, highest first so earlier indices stay valid. Rebuilding
+    # the rule from `iptables -S` does not work: it quotes the comment, and the
+    # quotes survive word splitting and never match anything.
+    for n in $($IPT -t nat -L PREROUTING --line-numbers -n 2>/dev/null \
+               | grep "$DNS_TAG" | awk '{print $1}' | sort -rn); do
+        $IPT -t nat -D PREROUTING "$n" 2>/dev/null
+    done
+}
+
+# ------------------------------------------------------------------ reconcile
+
+teardown() {
+    remove_routing_rules
+    remove_dns_rules
+    log "torn down: all rules removed"
+}
+
+reconcile() {
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        # A lock left behind by a SIGKILLed reconcile (OOM, procd killing a hung
+        # hotplug script) would otherwise disable this tool silently until the
+        # next reboot: every later reconcile would return success having done
+        # nothing. Break locks whose owner is gone.
+        owner=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+        if [ -n "${owner:-}" ] && kill -0 "$owner" 2>/dev/null; then
+            log "another reconcile (pid $owner) holds the lock, skipping this event"
+            return 0
+        fi
+        log "breaking stale lock (owner ${owner:-unknown} is gone)"
+        rm -rf "$LOCK_DIR"
+        mkdir "$LOCK_DIR" 2>/dev/null || { log "ERROR: cannot take lock, NOT reconciling"; return 1; }
+    fi
+    echo $$ > "$LOCK_DIR/pid" 2>/dev/null
+    trap 'rm -rf "$LOCK_DIR" 2>/dev/null' EXIT INT TERM
+
+    if ! ip_is_capable; then
+        log "FATAL: $IP cannot add unreachable rules (busybox applet?). NOT protecting, and saying so rather than failing open."
+        rmdir "$LOCK_DIR" 2>/dev/null; trap - EXIT INT TERM
+        return 1
+    fi
+
+    if [ "$(desired_state)" = "protect" ]; then
+        if ! routing_rules_ok; then
+            if install_routing_rules && routing_rules_ok; then
+                log "ARMED: WAN fallback blocked"
+            else
+                log "WARNING: routing rules INCOMPLETE after install, coverage is partial"
+            fi
+        fi
+        if ! dns_rules_ok; then
+            if install_dns_rules && dns_rules_ok; then
+                log "ARMED: client DNS redirected through the tunnel"
+            else
+                log "WARNING: DNS rules INCOMPLETE after install, client DNS may leak"
+            fi
+        fi
+    else
+        routing_rules_ok && { remove_routing_rules; log "DISARMED: routing"; }
+        dns_rules_any    && { remove_dns_rules;     log "DISARMED: dns"; }
+    fi
+
+    rm -rf "$LOCK_DIR" 2>/dev/null
+    trap - EXIT INT TERM
+    return 0        # a no-op reconcile is success, not failure
+}
+
+# ---------------------------------------------------------------- reporting
+
+status() {
+    echo "gl-ts-killswitch $VERSION"
+    echo
+    echo "  desired      : $(desired_state)"
+    echo "  routing rules: $(routing_rules_ok && echo complete || echo 'INCOMPLETE/absent')"
+    echo "  dns rules    : $(dns_rules_ok && echo complete || echo 'INCOMPLETE/absent')"
+    if [ -f "$OVERRIDE_FILE" ]; then
+        echo "  override     : $(cat "$OVERRIDE_FILE")  <- automation bypassed"
+    else
+        echo "  override     : auto"
+    fi
+    echo "  ip binary    : $IP  ($(ip_is_capable && echo 'supports unreachable rules' || echo 'CANNOT add unreachable rules'))"
+    echo
+    echo "  intent signals:"
+    echo "    uci enabled     : $(uci -q get tailscale.settings.enabled || echo unset)"
+    echo "    uci exit_node_ip: $(uci -q get tailscale.settings.exit_node_ip || echo 'unset (normal on some firmware)')"
+    echo "    daemon prefs    : $(prefs_exit_node 2>/dev/null || echo 'n/a, tailscaled not running')"
+    echo "    cached intent   : $(cat "$INTENT_CACHE" 2>/dev/null || echo none)"
+    if [ -f "$HEALTHY_MARKER" ]; then
+        echo "    healthy w/ node : yes, seen this boot"
+    else
+        echo "    healthy w/ node : NOT seen since boot -> will stay open rather than strand you"
+    fi
+    echo
+    echo "  protected interfaces (rules match ingress, not these subnets):"
+    for iface in $(protected_ifaces); do
+        printf "    %-10s v4=%-18s v6=%s\n" "$iface" "$(subnet4_of "$iface")" "$(subnets6_of "$iface" | tr '\n' ' ')"
+    done
+    echo
+    echo "  ip rules in the tailscale range:"
+    $IP rule show    2>/dev/null | awk -F: '$1 >= 5200 && $1 <= 5300 {print "    v4 " $0}'
+    $IP -6 rule show 2>/dev/null | awk -F: '$1 >= 5200 && $1 <= 5300 {print "    v6 " $0}'
+    echo
+    echo "  dns rules:"
+    out=$({ $IPT -t nat -S PREROUTING 2>/dev/null; $IPT6 -t nat -S PREROUTING 2>/dev/null; } | grep "$DNS_TAG")
+    if [ -n "$out" ]; then echo "$out" | sed 's/^/    /'; else echo "    (none)"; fi
+}
+
+case "${1:-}" in
+    reconcile) reconcile ;;
+    teardown)  teardown ;;
+    status)    status ;;
+    override)
+        case "${2:-}" in
+            on)   echo on  > "$OVERRIDE_FILE"; echo "forced ON";  reconcile ;;
+            off)  echo off > "$OVERRIDE_FILE"; echo "forced OFF"; reconcile ;;
+            auto) rm -f "$OVERRIDE_FILE";      echo "back to automatic"; reconcile ;;
+            *)    echo "usage: $0 override <on|off|auto>" >&2; exit 1 ;;
+        esac
+        ;;
+    *)
+        cat <<EOF
+gl-ts-killswitch $VERSION
+
+Event driven. Nothing polls. Rules match on ingress interface, so they are
+independent of your LAN addressing and cannot lock you out of the router.
+
+  status              what it wants, what is live, and why
+  reconcile           make reality match intent once
+  teardown            remove every rule, leaving your override alone
+  override on|off     bypass the automation
+  override auto       hand control back
+
+EOF
+        exit 1
+        ;;
+esac

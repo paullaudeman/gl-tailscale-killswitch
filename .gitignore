@@ -1,0 +1,47 @@
+# This repo is intended to be PUBLIC.
+# Nothing identifying Paul's own network may ever land in it.
+
+.DS_Store
+*.swp
+*.orig
+*.rej
+/tmp/
+
+# --- key material and anything that carries it -------------------------------
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*privatekey*
+*_privatekey
+authorized_keys
+known_hosts
+
+# --- live configs, which always contain real addresses -----------------------
+*.conf
+!**/etc/**/*.conf          # except any config that is part of the tool itself
+wg*.conf
+tailscaled.state
+/etc/config/
+
+# --- backups and captures ----------------------------------------------------
+*.bak
+*.bak-*
+*-backup*
+/backup/
+/vps-backup/
+*.pcap
+*.tar
+*.tar.gz
+*.ipk
+
+# --- private notes and the runbook, which is deliberately full of real data ---
+runbook*
+RUNBOOK*
+notes*
+NOTES*
+scratch*
+*-private.md
+*.local.md

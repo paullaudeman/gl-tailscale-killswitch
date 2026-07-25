@@ -1,0 +1,39 @@
+#!/bin/sh /etc/rc.common
+#
+# Trigger-only service: it registers config triggers and reconciles once at
+# boot. No instance, no daemon, no timer.
+#
+# START is late so netifd has brought the bridges up and their connected
+# routes exist, otherwise there is no subnet to derive rules from.
+
+USE_PROCD=1
+START=99
+
+start_service() {
+    /usr/sbin/gl-ts-killswitch reconcile
+}
+
+service_triggers() {
+    # Tailscale settings changing is an intent change.
+    procd_add_reload_trigger "tailscale"
+
+    # A firewall reload flushes the filter table, taking the DNS rules with
+    # it while the routing rules survive. Without this, protection silently
+    # goes half-missing on any firewall-adjacent change in the GL UI.
+    procd_add_reload_trigger "firewall"
+}
+
+reload_service() {
+    /usr/sbin/gl-ts-killswitch reconcile
+}
+
+# Removes the rules WITHOUT touching the override file. Writing "off" here
+# would silently downgrade a deliberate `override on` to auto on every
+# restart, since restart passes through stop.
+#
+# Note the ifup hotplug hook is independent and will reconcile again on the
+# next interface event. To stay off across events, use:
+#     gl-ts-killswitch override off
+stop_service() {
+    /usr/sbin/gl-ts-killswitch teardown >/dev/null 2>&1 || true
+}

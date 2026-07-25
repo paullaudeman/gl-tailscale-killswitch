@@ -1,0 +1,20 @@
+# Reconcile on interface events.
+#
+# `/etc/init.d/network restart` and netifd reconfigurations flush policy
+# routing rules. Nothing else would notice, since there is no daemon watching,
+# so this hook is what puts them back.
+#
+# ifupdate matters as much as ifup: IPv6 prefix delegation arriving or the
+# ISP renumbering fires ifupdate, and without it the new prefix would never
+# be protected while stale rules for the old one lingered.
+#
+# Runs at 99, after GL's own 19-tailscale-iface has had its say.
+#
+# `reconcile` is idempotent, takes its own lock and derives its own intent,
+# so it is safe to fire on every event regardless of state.
+
+case "$ACTION" in
+    ifup|ifupdate)
+        [ -x /usr/sbin/gl-ts-killswitch ] && /usr/sbin/gl-ts-killswitch reconcile >/dev/null 2>&1
+        ;;
+esac
